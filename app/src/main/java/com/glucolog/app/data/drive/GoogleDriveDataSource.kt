@@ -1,6 +1,7 @@
 package com.glucolog.app.data.drive
 
 import android.content.Context
+import android.net.Uri
 import com.glucolog.app.data.mock.MockGlucoseDataProvider
 import com.glucolog.app.model.DataSourceMode
 import com.glucolog.app.model.DriveSyncConfig
@@ -22,12 +23,17 @@ interface GlucoseRepository {
     suspend fun loadRecords(): Result<List<GlucoseRecord>>
     fun getDriveSyncConfig(): DriveSyncConfig
     fun updateDriveConfig(fileName: String, fileId: String)
-    suspend fun importWorkbookBytes(fileName: String, bytes: ByteArray): Result<List<GlucoseRecord>>
+    suspend fun importWorkbookBytes(
+        fileName: String,
+        bytes: ByteArray,
+        documentUri: String = ""
+    ): Result<List<GlucoseRecord>>
     suspend fun syncFromGoogleDrive(
         fileIdOrUrl: String,
         accessToken: String = "",
         fileName: String = ""
     ): Result<List<GlucoseRecord>>
+    suspend fun refreshActiveDriveSource(accessToken: String = ""): Result<List<GlucoseRecord>>
     suspend fun switchToMockPreview(): Result<List<GlucoseRecord>>
 }
 
@@ -239,8 +245,11 @@ class GoogleDriveWorkbookClient {
                 connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     instanceFollowRedirects = false
+                    useCaches = false
                     connectTimeout = 10_000
                     readTimeout = 20_000
+                    setRequestProperty("Cache-Control", "no-cache")
+                    setRequestProperty("Pragma", "no-cache")
                     if (accessToken.isNotEmpty()) {
                         setRequestProperty("Authorization", "Bearer $accessToken")
                     }
@@ -305,6 +314,7 @@ class LocalDriveCacheStore(context: Context) : DriveCacheStore {
             driveFileName = prefs.getString(KEY_FILE_NAME, "0-식단_혈당_기록표_20261024-1130.xlsx")
                 ?: "0-식단_혈당_기록표_20261024-1130.xlsx",
             driveFileId = prefs.getString(KEY_FILE_ID, "") ?: "",
+            persistedDocumentUri = prefs.getString(KEY_DOCUMENT_URI, "") ?: "",
             lastSyncedLabel = prefs.getString(KEY_LAST_SYNCED, "로컬 가상 데이터 로드됨")
                 ?: "로컬 가상 데이터 로드됨"
         )
@@ -315,6 +325,7 @@ class LocalDriveCacheStore(context: Context) : DriveCacheStore {
             .putString(KEY_MODE, config.mode.name)
             .putString(KEY_FILE_NAME, config.driveFileName)
             .putString(KEY_FILE_ID, config.driveFileId)
+            .putString(KEY_DOCUMENT_URI, config.persistedDocumentUri)
             .putString(KEY_LAST_SYNCED, config.lastSyncedLabel)
             .apply()
     }
@@ -338,14 +349,38 @@ class LocalDriveCacheStore(context: Context) : DriveCacheStore {
         const val KEY_MODE = "drive_mode"
         const val KEY_FILE_NAME = "drive_file_name"
         const val KEY_FILE_ID = "drive_file_id"
+        const val KEY_DOCUMENT_URI = "drive_document_uri"
         const val KEY_LAST_SYNCED = "drive_last_synced"
+    }
+}
+
+interface DocumentUriReader {
+    suspend fun readBytes(uriString: String): Result<ByteArray>
+}
+
+class NoOpDocumentUriReader : DocumentUriReader {
+    override suspend fun readBytes(uriString: String): Result<ByteArray> {
+        return Result.failure(IllegalStateException("문서 URI 리더가 설정되지 않았습니다."))
+    }
+}
+
+class ContentResolverDocumentUriReader(context: Context) : DocumentUriReader {
+    private val appContext = context.applicationContext
+
+    override suspend fun readBytes(uriString: String): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val uri = Uri.parse(uriString)
+            appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw IllegalStateException("연동된 Google Drive 파일을 다시 열 수 없습니다. 파일을 다시 선택해 주세요.")
+        }
     }
 }
 
 class HybridGlucoseRepository(
     private val mockDataProvider: MockGlucoseDataProvider = MockGlucoseDataProvider(),
     private val driveClient: GoogleDriveWorkbookClient = GoogleDriveWorkbookClient(),
-    private val cacheStore: DriveCacheStore = InMemoryDriveCacheStore()
+    private val cacheStore: DriveCacheStore = InMemoryDriveCacheStore(),
+    private val documentUriReader: DocumentUriReader = NoOpDocumentUriReader()
 ) : GlucoseRepository {
 
     private var cachedRecords: List<GlucoseRecord>? = null
@@ -382,7 +417,8 @@ class HybridGlucoseRepository(
 
     override suspend fun importWorkbookBytes(
         fileName: String,
-        bytes: ByteArray
+        bytes: ByteArray,
+        documentUri: String
     ): Result<List<GlucoseRecord>> = withContext(Dispatchers.IO) {
         runCatching {
             val parsed = DrivePayloadAutoParser.parse(bytes)
@@ -394,6 +430,7 @@ class HybridGlucoseRepository(
             syncConfig = syncConfig.copy(
                 mode = DataSourceMode.GOOGLE_DRIVE,
                 driveFileName = fileName.ifBlank { syncConfig.driveFileName },
+                persistedDocumentUri = documentUri.trim(),
                 lastSyncedLabel = "연동 완료 (${parsed.size}건 · ${LocalDateTime.now().format(syncTimeFormatter)})"
             )
             cacheStore.saveConfig(syncConfig)
@@ -418,11 +455,43 @@ class HybridGlucoseRepository(
                 mode = DataSourceMode.GOOGLE_DRIVE,
                 driveFileName = fileName.ifBlank { syncConfig.driveFileName },
                 driveFileId = target.trim(),
+                persistedDocumentUri = "",
                 lastSyncedLabel = "Drive 동기화 완료 (${parsed.size}건 · ${LocalDateTime.now().format(syncTimeFormatter)})"
             )
             cacheStore.saveConfig(syncConfig)
             parsed
         }
+    }
+
+    override suspend fun refreshActiveDriveSource(accessToken: String): Result<List<GlucoseRecord>> {
+        if (syncConfig.mode != DataSourceMode.GOOGLE_DRIVE) {
+            return loadRecords()
+        }
+        if (syncConfig.persistedDocumentUri.isNotBlank()) {
+            return documentUriReader.readBytes(syncConfig.persistedDocumentUri).mapCatching { bytes ->
+                val parsed = DrivePayloadAutoParser.parse(bytes)
+                require(parsed.isNotEmpty()) {
+                    "연동된 파일에서 유효한 혈당 기록을 찾지 못했습니다."
+                }
+                cacheStore.saveCachedBytes(bytes)
+                cachedRecords = parsed
+                syncConfig = syncConfig.copy(
+                    lastSyncedLabel = "자동 갱신 완료 (${parsed.size}건 · ${LocalDateTime.now().format(syncTimeFormatter)})"
+                )
+                cacheStore.saveConfig(syncConfig)
+                parsed
+            }
+        }
+        if (syncConfig.driveFileId.isNotBlank()) {
+            return syncFromGoogleDrive(
+                fileIdOrUrl = syncConfig.driveFileId,
+                accessToken = accessToken,
+                fileName = syncConfig.driveFileName
+            )
+        }
+        return Result.failure(
+            IllegalStateException("자동 갱신할 Drive 링크 또는 파일 권한 정보가 없습니다. 파일을 다시 선택하거나 링크를 등록해 주세요.")
+        )
     }
 
     override suspend fun switchToMockPreview(): Result<List<GlucoseRecord>> {
@@ -431,6 +500,7 @@ class HybridGlucoseRepository(
         cachedRecords = records
         syncConfig = syncConfig.copy(
             mode = DataSourceMode.MOCK_PREVIEW,
+            persistedDocumentUri = "",
             lastSyncedLabel = "로컬 가상 데이터 로드됨"
         )
         cacheStore.saveConfig(syncConfig)

@@ -605,6 +605,7 @@ fun DriveSyncDialog(
     onDismiss: () -> Unit,
     onPickDriveFile: () -> Unit = {},
     onSyncByLink: (fileIdOrUrl: String, accessToken: String, fileName: String) -> Unit = { _, _, _ -> },
+    onRefreshNow: () -> Unit = {},
     onSave: (fileName: String, fileId: String) -> Unit,
     onSwitchToMock: () -> Unit = {}
 ) {
@@ -676,6 +677,28 @@ fun DriveSyncDialog(
                         fontSize = 11.5.sp,
                         color = GlucoColors.OverRedDark
                     )
+                }
+            }
+
+            if (config.canAutoRefresh) {
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onRefreshNow,
+                    enabled = !isSyncing,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    if (isSyncing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = GlucoColors.TealPrimary
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("최신 데이터 불러오는 중...")
+                    } else {
+                        Text("🔄 지금 최신 데이터로 새로고침", fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
 

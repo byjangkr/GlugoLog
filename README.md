@@ -29,10 +29,10 @@ flowchart LR
 스마트폰 브라우저에서 아래 링크에 접속해 APK를 바로 내려받아 설치할 수 있습니다.
 
 - **최신 릴리즈 페이지**: [GlucoLog Releases (Latest)](https://github.com/byjangkr/GlugoLog/releases/latest)
-- **v1.0.0 APK 직접 다운로드**: [GlucoLog-v1.0.0.apk](https://github.com/byjangkr/GlugoLog/releases/download/v1.0.0/GlucoLog-v1.0.0.apk)
+- **v1.0.1 APK 직접 다운로드**: [GlucoLog-v1.0.1.apk](https://github.com/byjangkr/GlugoLog/releases/download/v1.0.1/GlucoLog-v1.0.1.apk)
 
 ### 설치 방법 (Android 8.0 이상)
-1. 스마트폰에서 위 **`GlucoLog-v1.0.0.apk`** 링크를 눌러 다운로드합니다.
+1. 스마트폰에서 위 **`GlucoLog-v1.0.1.apk`** 링크를 눌러 다운로드합니다.
 2. 다운로드된 APK 파일을 실행합니다. ("출처를 알 수 없는 앱 설치" 안내가 나오면 브라우저/파일 앱의 설치 권한을 허용해 주세요.)
 3. 앱 실행 후 우측 상단의 **`가상 데이터 (프로토타입)`** 배지를 눌러 본인 Google Drive의 엑셀 기록표(`.xlsx`)를 열거나 공유 링크로 동기화합니다.
 

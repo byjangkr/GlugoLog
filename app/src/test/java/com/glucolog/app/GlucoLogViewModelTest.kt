@@ -3,9 +3,12 @@ package com.glucolog.app
 import com.glucolog.app.data.drive.GlucoseRepository
 import com.glucolog.app.data.mock.MockGlucoseDataProvider
 import com.glucolog.app.data.settings.InMemoryThresholdSettingsStore
+import com.glucolog.app.model.DataSourceMode
 import com.glucolog.app.model.DriveSyncConfig
 import com.glucolog.app.model.GLUCOSE_THRESHOLD_MG_DL
 import com.glucolog.app.model.GlucoseRecord
+import com.glucolog.app.model.MealDetail
+import com.glucolog.app.model.MealTiming
 import com.glucolog.app.model.ThresholdViewMode
 import com.glucolog.app.model.ViewMode
 import com.glucolog.app.ui.GlucoLogViewModel
@@ -30,8 +33,9 @@ class GlucoLogViewModelTest {
     private val anchor = LocalDate.now()
 
     private class FakeRepository(private val anchorDate: LocalDate) : GlucoseRepository {
-        private var config = DriveSyncConfig()
-        private val data = MockGlucoseDataProvider().generateDataset(anchorDate)
+        var config = DriveSyncConfig()
+        var data = MockGlucoseDataProvider().generateDataset(anchorDate)
+        var refreshedData: List<GlucoseRecord>? = null
 
         override suspend fun loadRecords(): Result<List<GlucoseRecord>> = Result.success(data)
         override fun getDriveSyncConfig(): DriveSyncConfig = config
@@ -40,13 +44,33 @@ class GlucoLogViewModelTest {
         }
         override suspend fun importWorkbookBytes(
             fileName: String,
-            bytes: ByteArray
-        ): Result<List<GlucoseRecord>> = Result.success(data)
+            bytes: ByteArray,
+            documentUri: String
+        ): Result<List<GlucoseRecord>> {
+            config = config.copy(
+                mode = DataSourceMode.GOOGLE_DRIVE,
+                driveFileName = fileName,
+                persistedDocumentUri = documentUri
+            )
+            return Result.success(data)
+        }
         override suspend fun syncFromGoogleDrive(
             fileIdOrUrl: String,
             accessToken: String,
             fileName: String
-        ): Result<List<GlucoseRecord>> = Result.success(data)
+        ): Result<List<GlucoseRecord>> {
+            config = config.copy(
+                mode = DataSourceMode.GOOGLE_DRIVE,
+                driveFileId = fileIdOrUrl
+            )
+            return Result.success(data)
+        }
+        override suspend fun refreshActiveDriveSource(accessToken: String): Result<List<GlucoseRecord>> {
+            val next = refreshedData ?: data
+            data = next
+            config = config.copy(lastSyncedLabel = "자동 갱신 완료 (${next.size}건)")
+            return Result.success(next)
+        }
         override suspend fun switchToMockPreview(): Result<List<GlucoseRecord>> = Result.success(data)
     }
 
@@ -190,5 +214,32 @@ class GlucoLogViewModelTest {
         val cfg = vm.uiState.value.driveSyncConfig
         assertEquals("my_blood_sugar.json", cfg.driveFileName)
         assertEquals("drive_file_123", cfg.driveFileId)
+    }
+
+    @Test
+    fun refreshDriveData_fetchesNewerRecordsAndAdvancesAnchorDate() {
+        val repo = FakeRepository(anchor)
+        repo.config = DriveSyncConfig(
+            mode = DataSourceMode.GOOGLE_DRIVE,
+            persistedDocumentUri = "content://com.google.android.apps.docs.storage/document/123"
+        )
+        val newDate = anchor.plusDays(1)
+        val extraRecord = GlucoseRecord(
+            id = "new_rec_1",
+            timestamp = newDate.atTime(9, 30),
+            glucoseMgDl = 128,
+            timing = MealTiming.POST_BREAKFAST,
+            meal = MealDetail(title = "새 아침 기록", foods = listOf("계란", "샌드위치")),
+            postMealHours = 1
+        )
+        repo.refreshedData = repo.data + extraRecord
+
+        val vm = GlucoLogViewModel(repo)
+        val state = vm.uiState.value
+
+        assertEquals(repo.refreshedData?.size, state.allRecords.size)
+        assertEquals(newDate, state.anchorDate)
+        assertTrue(state.driveSyncConfig.canAutoRefresh)
+        assertTrue(state.driveSyncConfig.lastSyncedLabel.contains("자동 갱신 완료"))
     }
 }

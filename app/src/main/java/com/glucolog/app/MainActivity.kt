@@ -1,5 +1,6 @@
 package com.glucolog.app
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -32,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
@@ -60,6 +62,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.glucolog.app.data.drive.ContentResolverDocumentUriReader
 import com.glucolog.app.data.drive.HybridGlucoseRepository
 import com.glucolog.app.data.drive.LocalDriveCacheStore
 import com.glucolog.app.data.settings.SharedPrefsThresholdSettingsStore
@@ -88,7 +91,10 @@ class MainActivity : ComponentActivity() {
 
     private val vm: GlucoLogViewModel by viewModels {
         GlucoLogViewModel.Factory(
-            repository = HybridGlucoseRepository(cacheStore = LocalDriveCacheStore(applicationContext)),
+            repository = HybridGlucoseRepository(
+                cacheStore = LocalDriveCacheStore(applicationContext),
+                documentUriReader = ContentResolverDocumentUriReader(applicationContext)
+            ),
             thresholdStore = SharedPrefsThresholdSettingsStore(applicationContext)
         )
     }
@@ -97,13 +103,24 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@registerForActivityResult
+        runCatching {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
         val fileName = resolveDisplayName(uri) ?: "drive_glucose_log.xlsx"
         val bytes = runCatching {
             contentResolver.openInputStream(uri)?.use { it.readBytes() }
         }.getOrNull()
         if (bytes != null) {
-            vm.importWorkbookFromPicker(fileName, bytes)
+            vm.importWorkbookFromPicker(fileName, bytes, uri.toString())
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.refreshDriveData(silent = true, force = false)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -140,6 +157,7 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                     onSyncByLink = vm::syncFromGoogleDriveLink,
+                    onRefreshDrive = { vm.refreshDriveData(silent = false, force = true) },
                     onSaveDriveConfig = vm::saveDriveConfig,
                     onSwitchToMock = vm::switchToMockPreview,
                     onOpenThresholdDialog = vm::openThresholdDialog,
@@ -180,6 +198,7 @@ fun GlucoLogScreen(
     onDismissDriveDialog: () -> Unit,
     onPickDriveFile: () -> Unit = {},
     onSyncByLink: (String, String, String) -> Unit = { _, _, _ -> },
+    onRefreshDrive: () -> Unit = {},
     onSaveDriveConfig: (String, String) -> Unit,
     onSwitchToMock: () -> Unit = {},
     onOpenThresholdDialog: () -> Unit = {},
@@ -210,11 +229,14 @@ fun GlucoLogScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Top bar with icon + Drive skeleton pill
+            // Top bar with icon + Drive status pill + quick refresh button
             item {
                 GlucoTopHeader(
                     syncLabel = state.driveSyncConfig.mode.label,
-                    onDriveClick = onOpenDriveDialog
+                    canRefresh = state.driveSyncConfig.canAutoRefresh,
+                    isRefreshing = state.isAutoRefreshing || state.isDriveSyncing,
+                    onDriveClick = onOpenDriveDialog,
+                    onRefreshClick = onRefreshDrive
                 )
             }
 
@@ -416,11 +438,12 @@ fun GlucoLogScreen(
     if (state.showDriveDialog) {
         DriveSyncDialog(
             config = state.driveSyncConfig,
-            isSyncing = state.isDriveSyncing,
+            isSyncing = state.isDriveSyncing || state.isAutoRefreshing,
             statusMessage = state.driveStatusMessage,
             onDismiss = onDismissDriveDialog,
             onPickDriveFile = onPickDriveFile,
             onSyncByLink = onSyncByLink,
+            onRefreshNow = onRefreshDrive,
             onSave = onSaveDriveConfig,
             onSwitchToMock = onSwitchToMock
         )
@@ -438,7 +461,10 @@ fun GlucoLogScreen(
 @Composable
 private fun GlucoTopHeader(
     syncLabel: String,
-    onDriveClick: () -> Unit
+    canRefresh: Boolean = false,
+    isRefreshing: Boolean = false,
+    onDriveClick: () -> Unit,
+    onRefreshClick: () -> Unit = {}
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -469,31 +495,66 @@ private fun GlucoTopHeader(
             }
         }
 
-        Surface(
-            modifier = Modifier
-                .clip(RoundedCornerShape(20.dp))
-                .clickable { onDriveClick() },
-            shape = RoundedCornerShape(20.dp),
-            color = GlucoColors.Surface,
-            shadowElevation = 1.dp
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
+            if (canRefresh) {
+                Surface(
                     modifier = Modifier
-                        .size(8.dp)
+                        .size(32.dp)
                         .clip(CircleShape)
-                        .background(GlucoColors.TealPrimary)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = syncLabel,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = GlucoColors.TextSecondary
-                )
+                        .clickable(enabled = !isRefreshing) { onRefreshClick() }
+                        .testTag("btn_drive_refresh"),
+                    shape = CircleShape,
+                    color = GlucoColors.Surface,
+                    shadowElevation = 1.dp
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (isRefreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = GlucoColors.TealPrimary
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = "Google Drive 새로고침",
+                                modifier = Modifier.size(18.dp),
+                                tint = GlucoColors.TealDark
+                            )
+                        }
+                    }
+                }
+            }
+
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .clickable { onDriveClick() },
+                shape = RoundedCornerShape(20.dp),
+                color = GlucoColors.Surface,
+                shadowElevation = 1.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(GlucoColors.TealPrimary)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = syncLabel,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = GlucoColors.TextSecondary
+                    )
+                }
             }
         }
     }

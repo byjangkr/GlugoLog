@@ -136,6 +136,11 @@ data class DriveSyncConfig(
     val mode: DataSourceMode = DataSourceMode.MOCK_PREVIEW,
     val driveFileName: String = "0-식단_혈당_기록표_20261024-1130.xlsx",
     val driveFileId: String = "",
+    val persistedDocumentUri: String = "",
     val accountEmail: String = "연결 안 됨 (링크/파일 선택 사용)",
     val lastSyncedLabel: String = "로컬 가상 데이터 로드됨"
-)
+) {
+    val canAutoRefresh: Boolean
+        get() = mode == DataSourceMode.GOOGLE_DRIVE &&
+            (driveFileId.isNotBlank() || persistedDocumentUri.isNotBlank())
+}

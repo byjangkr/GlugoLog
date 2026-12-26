@@ -40,6 +40,7 @@ data class GlucoUiState(
     val showMealDetailSheet: Boolean = false,
     val showDriveDialog: Boolean = false,
     val isDriveSyncing: Boolean = false,
+    val isAutoRefreshing: Boolean = false,
     val driveStatusMessage: String? = null,
     val showThresholdDialog: Boolean = false,
     val thresholdConfig: ThresholdConfig = ThresholdConfig(),
@@ -63,6 +64,7 @@ class GlucoLogViewModel(
     private val shortDayFormatter = DateTimeFormatter.ofPattern("M월 d일", Locale.KOREAN)
     private val monthFormatter = DateTimeFormatter.ofPattern("yyyy년 M월", Locale.KOREAN)
     private val rangeDateFormatter = DateTimeFormatter.ofPattern("yyyy.M.d", Locale.KOREAN)
+    private var lastAutoRefreshElapsedMs: Long = 0L
 
     init {
         loadData()
@@ -89,6 +91,9 @@ class GlucoLogViewModel(
                                 driveSyncConfig = repository.getDriveSyncConfig()
                             )
                         )
+                    }
+                    if (repository.getDriveSyncConfig().canAutoRefresh) {
+                        refreshDriveData(silent = true, force = true)
                     }
                 }
                 .onFailure { err ->
@@ -283,11 +288,16 @@ class GlucoLogViewModel(
         }
     }
 
-    fun importWorkbookFromPicker(fileName: String, bytes: ByteArray) {
+    fun importWorkbookFromPicker(
+        fileName: String,
+        bytes: ByteArray,
+        documentUri: String = ""
+    ) {
         viewModelScope.launch {
             _uiState.update { it.copy(isDriveSyncing = true, driveStatusMessage = null) }
-            repository.importWorkbookBytes(fileName, bytes)
+            repository.importWorkbookBytes(fileName, bytes, documentUri)
                 .onSuccess { records ->
+                    lastAutoRefreshElapsedMs = System.currentTimeMillis()
                     _uiState.update { current ->
                         val latestDate = records.maxOfOrNull { it.timestamp.toLocalDate() } ?: current.anchorDate
                         val earliestDate = records.minOfOrNull { it.timestamp.toLocalDate() } ?: latestDate
@@ -311,6 +321,64 @@ class GlucoLogViewModel(
                         it.copy(
                             isDriveSyncing = false,
                             driveStatusMessage = err.message ?: "엑셀 파일을 읽는 중 오류가 발생했습니다."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun refreshDriveData(silent: Boolean = false, force: Boolean = false) {
+        val currentState = _uiState.value
+        if (!currentState.driveSyncConfig.canAutoRefresh) return
+        if (currentState.isAutoRefreshing || currentState.isDriveSyncing) return
+
+        val now = System.currentTimeMillis()
+        if (!force && silent && (now - lastAutoRefreshElapsedMs) < 15_000L) return
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isAutoRefreshing = true,
+                    driveStatusMessage = if (silent) it.driveStatusMessage else null
+                )
+            }
+            repository.refreshActiveDriveSource()
+                .onSuccess { records ->
+                    lastAutoRefreshElapsedMs = System.currentTimeMillis()
+                    _uiState.update { current ->
+                        val prevLatest = current.allRecords.maxOfOrNull { it.timestamp.toLocalDate() }
+                        val newLatest = records.maxOfOrNull { it.timestamp.toLocalDate() } ?: current.anchorDate
+                        val updatedAnchor = if (prevLatest != null && current.anchorDate == prevLatest && newLatest.isAfter(prevLatest)) {
+                            newLatest
+                        } else {
+                            current.anchorDate
+                        }
+                        val updatedRangeEnd = if (prevLatest != null && current.rangeEndDate == prevLatest && newLatest.isAfter(prevLatest)) {
+                            newLatest
+                        } else {
+                            current.rangeEndDate
+                        }
+                        recomputePeriodState(
+                            current.copy(
+                                isAutoRefreshing = false,
+                                anchorDate = updatedAnchor,
+                                rangeEndDate = updatedRangeEnd,
+                                selectedDayInPeriod = if (updatedAnchor != current.anchorDate) updatedAnchor else current.selectedDayInPeriod,
+                                allRecords = records,
+                                driveSyncConfig = repository.getDriveSyncConfig()
+                            )
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isAutoRefreshing = false,
+                            driveStatusMessage = if (silent) {
+                                it.driveStatusMessage
+                            } else {
+                                err.message ?: "최신 데이터를 불러오지 못했습니다."
+                            }
                         )
                     }
                 }
